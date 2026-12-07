@@ -72,18 +72,34 @@ const ICON_PATHS = {
 
 const QP = (() => {
   const CLASSES = ["Class 9th", "Class 10th", "Class 1st year", "Class 2nd year"];
-  let serverOffset = 0;   // serverTime − clientTime (only applied when the device clock is clearly wrong)
+  const OFFSET_KEY = "qp_clock_offset_v1";
+  let serverOffset = 0;   // serverTime − clientTime (persisted so fast/wrong phone clocks don't expire sessions on reload)
+  let clockSynced = false;
   let busy = 0;
+
+  // Restore last known server clock offset immediately on boot (within 24h)
+  try {
+    const saved = JSON.parse(localStorage.getItem(OFFSET_KEY) || "null");
+    if (saved && typeof saved.offset === "number" && !isNaN(saved.offset) && Math.abs(Date.now() - (saved.at || 0)) < 24 * 3600 * 1000) {
+      serverOffset = saved.offset;
+    }
+  } catch (e) { /* ignore */ }
 
   const icon = (name, cls = "") => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const now = () => Date.now() + serverOffset;
+  const isClockSynced = () => clockSynced;
+  const getServerOffset = () => serverOffset;
 
-  function syncClock(serverTime) {
+  function syncClock(serverTime, referenceClientMs = Date.now(), isLive = true) {
     const t = new Date(serverTime).getTime();
     if (isNaN(t)) return;
-    const diff = t - Date.now();
-    serverOffset = Math.abs(diff) > 15000 ? diff : 0;
+    const diff = t - referenceClientMs;
+    serverOffset = Math.abs(diff) > 3000 ? diff : 0;
+    if (isLive) {
+      clockSynced = true;
+      try { localStorage.setItem(OFFSET_KEY, JSON.stringify({ offset: serverOffset, at: Date.now() })); } catch (e) { /* ignore */ }
+    }
   }
 
   function setBusy(delta) {
@@ -133,7 +149,11 @@ const QP = (() => {
     let hadCache = false;
     try {
       const c = JSON.parse(sessionStorage.getItem(key) || "null");
-      if (c && Date.now() - c.t < ttlMs) { hadCache = true; onData(c.d, { cached: true }); }
+      if (c && Date.now() - c.t < ttlMs) {
+        if (!clockSynced && c.d && c.d.serverTime && c.t) syncClock(c.d.serverTime, c.t, false);
+        hadCache = true;
+        onData(c.d, { cached: true });
+      }
     } catch (e) { /* ignore */ }
     return get(params).then(d => {
       if (d.status === "success") {
@@ -201,7 +221,7 @@ const QP = (() => {
   /* ---------- Native <dialog> modals ---------- */
   // Light-dismiss fallback for browsers without `closedby` support (Safari)
   function enableLightDismiss(dialog) {
-    if ("closedBy" in HTMLDialogElement.prototype) return;
+    if (typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype) return;
     dialog.addEventListener("click", e => {
       if (e.target !== dialog) return;
       const r = dialog.getBoundingClientRect();
@@ -328,7 +348,9 @@ const QP = (() => {
   }
 
   function uid() {
-    return (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+    return (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : Date.now().toString(36) + Math.random().toString(36).slice(2));
   }
 
   function generateQuizCode(len = 6) {
@@ -773,7 +795,7 @@ const QP = (() => {
   }
 
   return {
-    CLASSES, icon, sleep, now, get, post, cachedGet, clearCache, esc, toast, withLoading, hidePreloader,
+    CLASSES, icon, sleep, now, isClockSynced, getServerOffset, get, post, cachedGet, clearCache, esc, toast, withLoading, hidePreloader,
     confirmDialog, enableLightDismiss, fmtDateTime, fmtDuration, attemptDurationSec, fmtTimeTaken, fmtClock,
     toLocalInput, initials, statusBadge, resultBadge, isAttemptPassed, download, toCSV, uid, generateQuizCode,
     buildQuizShareUrl, downloadQuizPdf, downloadMeritListPdf, skeletonRows, emptyState, initShell

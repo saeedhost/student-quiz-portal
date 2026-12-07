@@ -445,7 +445,7 @@
   </form>
 </dialog>
 
-<script src="common.js?v=7"></script>
+<script src="common.js?v=8"></script>
 <script>
 const { icon, esc } = QP;
 const $ = id => document.getElementById(id);
@@ -458,6 +458,60 @@ let listSignature = "";
 let lastResult = null;
 let resultFilter = "all";
 let pdfTargetResult = null;
+let awaitingBootClockSync = false;
+let quizHistoryGuarded = false;
+
+function hasLiveQuizSession() {
+  return Boolean(session && (session.status === "in_progress" || session.status === "ready_to_submit"));
+}
+
+function armQuizBackGuard() {
+  if (quizHistoryGuarded || !hasLiveQuizSession()) return;
+  try {
+    if (window.history && window.history.pushState) {
+      window.history.pushState({ qpQuizLock: true }, document.title);
+      quizHistoryGuarded = true;
+    }
+  } catch (e) { /* ignore */ }
+}
+
+// Prevent accidental Android/browser Back button from kicking the student out of an active quiz
+window.addEventListener("popstate", () => {
+  if (!hasLiveQuizSession() || submitting) {
+    quizHistoryGuarded = false;
+    return;
+  }
+  try {
+    if (window.history && window.history.pushState) {
+      window.history.pushState({ qpQuizLock: true }, document.title);
+    }
+  } catch (e) { /* ignore */ }
+  if ($("quizEnginePage").classList.contains("hidden")) {
+    showPage("quizEnginePage");
+  }
+  QP.toast("Back button is disabled during an active quiz — use Skip for Later or Submit Quiz.", "warning", 3200);
+});
+
+// Warn before accidental tab close or reload during an active quiz
+window.addEventListener("beforeunload", e => {
+  if (hasLiveQuizSession() && !submitting) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
+// Restore quiz screen cleanly if mobile browser resumes the page from back-forward cache (bfcache)
+window.addEventListener("pageshow", e => {
+  if (e.persisted && currentStudent) {
+    session = loadSession();
+    if (hasLiveQuizSession() && session.deadline > QP.now()) {
+      showPage("quizEnginePage");
+      armQuizBackGuard();
+    } else {
+      loadQuizzes();
+    }
+  }
+});
 
 // Capture one-click share link (?quiz=...&code=...) before login/registration
 (function captureQuizInvite() {
@@ -552,7 +606,10 @@ function showPage(id) {
   });
   $("refreshBtn").classList.toggle("hidden", id === "quizEnginePage" || id === "resultPage");
   if (id === "myQuizzesPage") loadMyQuizzes();
-  if (id === "quizEnginePage") renderEngine();
+  if (id === "quizEnginePage") {
+    armQuizBackGuard();
+    renderEngine();
+  }
   updateBanners();
   window.scrollTo({ top: 0 });
 }
@@ -701,6 +758,26 @@ function showAuth() {
   QP.hidePreloader();
 }
 
+function reconcileRestoredSession() {
+  if (!session) return;
+  if (session.status === "pending_submit") {
+    showPage("upcomingPage");
+    setTimeout(() => submitSession(true), 400);
+    return;
+  }
+  if (session.status === "in_progress") catchUpExpiredQuestions();
+  if (hasLiveQuizSession() && session.deadline > QP.now()) {
+    showPage("quizEnginePage");
+    QP.hidePreloader();
+    QP.toast("Welcome back! Your quiz progress has been restored.", "info");
+  } else if (session.status === "pending_submit" || session.deadline <= QP.now()) {
+    showPage("upcomingPage");
+    setTimeout(() => submitSession(true), 400);
+  } else {
+    showPage("upcomingPage");
+  }
+}
+
 function initStudentSession() {
   $("authView").classList.add("hidden");
   $("appView").classList.remove("hidden");
@@ -713,19 +790,41 @@ function initStudentSession() {
   $("welcomeSub").textContent = `Showing available quizzes for ${currentStudent.studentClass}. Completed quizzes move to My Results.`;
 
   session = loadSession();
-  if (session && session.status === "in_progress") catchUpExpiredQuestions();
+  awaitingBootClockSync = false;
 
-  if (session && (session.status === "in_progress" || session.status === "ready_to_submit") && session.deadline > QP.now()) {
-    showPage("quizEnginePage");
-    QP.hidePreloader();
-    QP.toast("Welcome back! Your quiz progress has been restored.", "info");
+  if (session && hasLiveQuizSession()) {
+    if (session.deadline > QP.now()) {
+      // Restored with time left (using persisted server clock offset) — open immediately!
+      if (session.status === "in_progress") catchUpExpiredQuestions();
+      if (hasLiveQuizSession() && session.deadline > QP.now()) {
+        showPage("quizEnginePage");
+        QP.hidePreloader();
+        QP.toast("Welcome back! Your quiz progress has been restored.", "info");
+      } else {
+        // Re-verify with true server time before ever auto-submitting on boot
+        awaitingBootClockSync = !QP.isClockSynced();
+        showPage("upcomingPage");
+      }
+    } else if (!QP.isClockSynced()) {
+      // Device clock may be ahead of server time — DO NOT auto-submit blank quiz before syncing serverTime!
+      awaitingBootClockSync = true;
+      showPage("upcomingPage");
+    } else {
+      reconcileRestoredSession();
+    }
+  } else if (session && session.status === "pending_submit") {
+    showPage("upcomingPage");
+    setTimeout(() => submitSession(true), 600);
   } else {
     showPage("upcomingPage");
   }
-  loadQuizzes();
-  if (session && (session.status === "pending_submit" || session.deadline <= QP.now())) {
-    setTimeout(() => submitSession(true), 600);
-  }
+
+  loadQuizzes().then(() => {
+    if (awaitingBootClockSync) {
+      awaitingBootClockSync = false;
+      reconcileRestoredSession();
+    }
+  });
 }
 
 /* ================= Local session storage ================= */
@@ -755,6 +854,12 @@ function loadSession() {
     if (!s.phase) {
       s.phase = s.answers.some(a => a.status === "pending") ? "initial" : "review_skipped";
     }
+    if (typeof s.current !== "number" || isNaN(s.current) || s.current < 0 || s.current >= s.questions.length) {
+      const firstPend = s.answers.findIndex(a => a.status === "pending");
+      const firstSkip = s.answers.findIndex(a => a.status === "skipped");
+      s.current = firstPend !== -1 ? firstPend : (firstSkip !== -1 ? firstSkip : 0);
+    }
+    if (typeof s.deadline !== "number" || isNaN(s.deadline)) return null;
     // Upgrade older sessions that didn't have per-MCQ deadline fields
     if (!s.questionDeadline) {
       const now = QP.now();
@@ -776,6 +881,8 @@ function saveSession() {
 function clearSession() {
   localStorage.removeItem(sessionKey());
   session = null;
+  quizHistoryGuarded = false;
+  awaitingBootClockSync = false;
 }
 function doneList() {
   try { return JSON.parse(localStorage.getItem(doneKey()) || "[]"); } catch (e) { return []; }
@@ -816,6 +923,18 @@ function loadQuizzes(btn) {
       QP.hidePreloader();
       return;
     }
+    if (data.studentProfile && currentStudent) {
+      const changed = (data.studentProfile.studentClass && data.studentProfile.studentClass !== currentStudent.studentClass) ||
+        (data.studentProfile.studentName && data.studentProfile.studentName !== currentStudent.studentName);
+      if (changed) {
+        currentStudent.studentName = data.studentProfile.studentName || currentStudent.studentName;
+        currentStudent.studentClass = data.studentProfile.studentClass || currentStudent.studentClass;
+        localStorage.setItem("quiz_student", JSON.stringify(currentStudent));
+        $("userName").textContent = currentStudent.studentName;
+        $("userClass").textContent = currentStudent.username ? `@${currentStudent.username} • ${currentStudent.studentClass}` : currentStudent.studentClass;
+        $("welcomeSub").textContent = `Showing available quizzes for ${currentStudent.studentClass}. Completed quizzes move to My Results.`;
+      }
+    }
     if (Array.isArray(data.attemptedQuizzes)) {
       if (!meta || !meta.cached) {
         // Sync local done-list with server so teacher re-attempt resets take effect immediately
@@ -827,7 +946,7 @@ function loadQuizzes(btn) {
     quizzes = data.quizzes || [];
     renderQuizList();
     QP.hidePreloader();
-    handlePendingQuizInvite();
+    handlePendingQuizInvite(Boolean(meta && meta.cached));
   });
   if (btn) QP.withLoading(btn, () => run);
   return run;
@@ -835,7 +954,11 @@ function loadQuizzes(btn) {
 
 function quizDurationMs(q) {
   let ms = Number(q.totalTimeMinutes) * 60000;
-  if (!q.forceActive && q.expiresAt) ms = Math.min(ms, new Date(q.expiresAt).getTime() - QP.now());
+  if (!(ms > 0)) ms = 60000;
+  if (!q.forceActive && q.expiresAt) {
+    const expMs = new Date(q.expiresAt).getTime();
+    if (!isNaN(expMs)) ms = Math.min(ms, expMs - QP.now());
+  }
   return ms;
 }
 
@@ -859,7 +982,11 @@ function renderQuizList() {
   $("statScheduled").textContent = items.filter(q => q.live === "Scheduled").length;
 
   if (!items.length) {
-    list.innerHTML = `<div class="empty-card">${QP.emptyState("No quizzes available right now", `No pending quizzes for ${currentStudent.studentClass}. Completed quizzes can be viewed in My Results.`, "book")}</div>`;
+    const completed = doneList();
+    const extraBtn = completed.length
+      ? `<p class="hint" style="margin-top:.25rem">Completed quizzes (${completed.length}, e.g. <b>${esc(completed[0])}</b>) move to My Results.</p><button type="button" class="btn btn-soft btn-sm mt-2" data-goto="myQuizzesPage">${icon("history", "ic-sm")} View My Results</button>`
+      : "";
+    list.innerHTML = `<div class="empty-card"><div class="empty"><div class="empty-ic">${icon("book", "ic-lg")}</div><h4>No quizzes available right now</h4><p>No pending quizzes for ${esc(currentStudent.studentClass)}. Completed quizzes can be viewed in My Results.</p>${extraBtn}</div></div>`;
     return;
   }
   list.innerHTML = items.map(q => {
@@ -914,8 +1041,9 @@ $("startCodeInput").addEventListener("input", e => {
   e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10);
   $("startCodeError").style.display = "none";
 });
-$("closeStartDlg").addEventListener("click", () => startDlg.close());
-$("cancelStartBtn").addEventListener("click", () => startDlg.close());
+$("closeStartDlg").addEventListener("click", () => { if (!$("confirmStartBtn").disabled) startDlg.close(); });
+$("cancelStartBtn").addEventListener("click", () => { if (!$("confirmStartBtn").disabled) startDlg.close(); });
+startDlg.addEventListener("cancel", e => { if ($("confirmStartBtn").disabled) e.preventDefault(); });
 startDlg.addEventListener("close", () => { startDlg.returnValue = ""; });
 
 function shuffle(arr) {
@@ -924,13 +1052,17 @@ function shuffle(arr) {
   return a;
 }
 
-function handlePendingQuizInvite() {
+function handlePendingQuizInvite(isCached = false) {
   let inv = null;
   try { inv = JSON.parse(sessionStorage.getItem("qp_invite") || "null"); } catch (e) { /* ignore */ }
-  if (!inv || !inv.quiz || !quizzes.length) return;
-  sessionStorage.removeItem("qp_invite");
+  if (!inv || !inv.quiz) return;
   const match = quizzes.find(q => q.quizName.toLowerCase() === inv.quiz.toLowerCase());
-  if (!match) return QP.toast(`Quiz "${inv.quiz}" is not available for ${currentStudent.studentClass} (or was already completed).`, "info", 5000);
+  if (!match) {
+    if (isCached) return; // Wait for fresh server response before concluding quiz is unavailable
+    sessionStorage.removeItem("qp_invite");
+    return QP.toast(`Quiz "${inv.quiz}" is not available for ${currentStudent.studentClass} (or was already completed).`, "info", 5000);
+  }
+  sessionStorage.removeItem("qp_invite");
   const st = liveStatus(match);
   if (st === "Scheduled") return QP.toast(`"${match.quizName}" opens at ${QP.fmtDateTime(match.startsAt)}.`, "info", 5000);
   if (st === "Expired") return QP.toast(`"${match.quizName}" has already closed.`, "warning", 5000);
@@ -1042,8 +1174,12 @@ $("startQuizForm").addEventListener("submit", async e => {
     }
 
     const quiz = data.quiz;
+    if (!quiz || !Array.isArray(quiz.questions) || !quiz.questions.length) {
+      startDlg.close();
+      return QP.toast("This quiz has no questions available. Please notify your teacher.", "error");
+    }
     const durationMs = quizDurationMs(quiz);
-    if (durationMs < 5000) {
+    if (!(durationMs >= 5000)) {
       startDlg.close();
       return QP.toast("This quiz window has already closed.", "error");
     }
@@ -1659,7 +1795,7 @@ async function submitSession(auto) {
 $("retrySubmitBtn").addEventListener("click", () => submitSession(false));
 
 function updateBanners() {
-  const pending = session && (session.status === "pending_submit" || session.deadline <= QP.now());
+  const pending = session && !awaitingBootClockSync && (session.status === "pending_submit" || session.deadline <= QP.now());
   const inProg = session && !pending && (session.status === "in_progress" || session.status === "ready_to_submit");
   const onEngine = !$("quizEnginePage").classList.contains("hidden");
   $("pendingBanner").classList.toggle("hidden", !pending);
@@ -1852,7 +1988,7 @@ function tick() {
     const sig = visibleAvailableQuizzes().map(q => q.quizName + q.live + q.hasCode).join("|");
     if (sig !== listSignature) renderQuizList();
   }
-  if (session && (session.status === "in_progress" || session.status === "ready_to_submit")) {
+  if (session && (session.status === "in_progress" || session.status === "ready_to_submit") && !awaitingBootClockSync) {
     const now = QP.now();
     const overallLeft = session.deadline - now;
     const total = session.deadline - new Date(session.startedAt).getTime();
@@ -1864,6 +2000,8 @@ function tick() {
     overallBox.classList.toggle("warn", overallLeft > 60000 && (overallLeft <= 5 * 60000 || overallLeft <= total * 0.2));
 
     if (overallLeft <= 0 && !submitting) {
+      // Never auto-submit a restored session before confirming server time at least once
+      if (!QP.isClockSynced()) return;
       session.answers.forEach(a => {
         if (a.status === "pending" || a.status === "skipped") {
           if (a.selected && a.selected !== "Not Solved") {
